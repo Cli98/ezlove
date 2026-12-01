@@ -16,6 +16,7 @@ from app.models.alert import Alert
 from app.models.community import CommunityWorker
 from app.models.community_event import CommunityEvent
 from app.services import nbiot, phchn_open_api
+from app.services.pir_alerts import non_legacy_pir_alert_clause
 
 router = APIRouter(prefix="/community", tags=["community-devices"])
 
@@ -128,7 +129,11 @@ async def list_devices(
         rows = (
             await db.execute(
                 select(Alert)
-                .where(Alert.elder_id.in_(elder_ids), Alert.community_id == worker.community_id)
+                .where(
+                    Alert.elder_id.in_(elder_ids),
+                    Alert.community_id == worker.community_id,
+                    non_legacy_pir_alert_clause(),
+                )
                 .order_by(Alert.created_at.desc())
             )
         ).scalars().all()
@@ -266,7 +271,10 @@ async def device_detail(
     status = await phchn_open_api.fetch_device_status(sn, use_cache=False)  # 详情页取实时值
 
     # 最近告警：绑定老人按 elder_id + 设备维度；未绑定按工单文案中的 SN 尾号匹配
-    alerts_query = select(Alert).where(Alert.community_id == worker.community_id)
+    alerts_query = select(Alert).where(
+        Alert.community_id == worker.community_id,
+        non_legacy_pir_alert_clause(),
+    )
     if elder is not None:
         alerts_query = alerts_query.where(Alert.elder_id == elder.id)
         alerts = [

@@ -8,8 +8,10 @@ import json
 from datetime import datetime, timedelta
 
 import pytest
+from sqlalchemy import func, select
 
 from app.config import settings
+from app.models.alert import Alert
 from app.models.community_event import CommunityEvent
 from app.models.risk_snapshot import RiskScoreSnapshot
 from app.services import nbiot, phchn_open_api
@@ -310,7 +312,7 @@ async def test_list_devices_scopes_alerts_by_device_type(db, client, registry, m
     await create_alert(
         db, elder_id=wang.id, community_id=community_a.id,
         alert_type="no_activity", alert_level="info",
-        message="王奶奶 已超过12小时没有活动迹象，建议电话或上门问候",
+        message="王奶奶家的红外设备报告探测区域暂无活动，建议电话或上门问候",
         trigger_rule="no_activity_trace", created_at=now - timedelta(hours=1),
     )
     await create_alert(
@@ -343,7 +345,7 @@ async def test_device_detail_scopes_alerts_by_device_type(db, client, registry, 
     await create_alert(
         db, elder_id=wang.id, community_id=community_a.id,
         alert_type="no_activity", alert_level="info",
-        message="王奶奶 已超过12小时没有活动迹象", trigger_rule="no_activity_trace",
+        message="王奶奶家的红外设备报告探测区域暂无活动", trigger_rule="no_activity_trace",
     )
     await create_alert(
         db, elder_id=wang.id, community_id=community_a.id,
@@ -361,6 +363,53 @@ async def test_device_detail_scopes_alerts_by_device_type(db, client, registry, 
 
     resp = await client.get("/api/v1/community/devices/SN-C", headers=worker_headers(worker_a))
     assert [alert["alert_type"] for alert in resp.json()["alerts"]] == ["no_activity"]
+
+
+async def test_legacy_pir_alerts_do_not_fill_device_history(db, client, registry, monkeypatch):
+    """旧版时长误报保留在数据库，但不占据设备最近记录的查询窗口。"""
+    community, _, worker, _, elder, _ = await _two_communities_with_elders(db, registry)
+    registry["SN-C"] = {
+        "sn": "SN-C", "device_type": 12, "label": "红外C",
+        "elder_record_id": registry["SN-A"]["elder_record_id"],
+    }
+    now = datetime.now()
+    current = Alert(
+        elder_id=elder.id, community_id=community.id,
+        alert_type="no_activity", alert_level="info",
+        message="王奶奶家的红外设备报告探测区域暂无活动，建议电话或上门问候",
+        trigger_rule="no_activity_trace", created_at=now - timedelta(days=2),
+    )
+    legacy = [
+        Alert(
+            elder_id=elder.id, community_id=community.id,
+            alert_type="no_activity", alert_level="info",
+            message=f"王奶奶 已超过{700 + i}小时没有活动迹象，建议电话或上门问候",
+            trigger_rule="no_activity_trace", created_at=now - timedelta(minutes=i + 1),
+            is_resolved=i % 2 == 0,
+        )
+        for i in range(55)
+    ]
+    db.add_all([current, *legacy])
+    await db.commit()
+    _fake_fetch_many(monkeypatch)
+
+    async def fake_status(sn, use_cache=True):
+        return _stub_status(sn)
+
+    monkeypatch.setattr(phchn_open_api, "fetch_device_status", fake_status)
+
+    listed = await client.get("/api/v1/community/devices", headers=worker_headers(worker))
+    rows = {row["sn"]: row for row in listed.json()["devices"]}
+    assert rows["SN-C"]["last_alert"]["message"] == current.message
+
+    detail = await client.get("/api/v1/community/devices/SN-C", headers=worker_headers(worker))
+    assert detail.status_code == 200
+    assert [alert["message"] for alert in detail.json()["alerts"]] == [current.message]
+    assert [record["message"] for record in detail.json()["records"]] == [current.message]
+    count = (await db.execute(
+        select(func.count(Alert.id)).where(Alert.elder_id == elder.id)
+    )).scalar_one()
+    assert count == 56  # 原始告警保留供审计
 
 
 async def test_list_devices_last_record_merges_alert_and_device_event(db, client, registry, monkeypatch):

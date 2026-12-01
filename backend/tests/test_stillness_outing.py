@@ -295,7 +295,7 @@ async def test_pir_present_resolves_old_inactivity_alert(db, monkeypatch):
     await _set_rule(db, community.id, "no_activity_trace", hours=12, **FULL_DAY)
     _patch_registry(monkeypatch, record.id, alert_checker.MOTION_DEVICE_TYPE, "PIR-RESOLVE")
     db.add(Alert(elder_id=elder.id, community_id=community.id, alert_type="no_activity",
-                 alert_level="info", message="已超过748小时没有活动迹象",
+                 alert_level="info", message="红外设备报告探测区域暂无活动",
                  trigger_rule="no_activity_trace", is_resolved=False))
     await db.commit()
 
@@ -311,6 +311,90 @@ async def test_pir_present_resolves_old_inactivity_alert(db, monkeypatch):
     assert old.is_resolved is True
     assert old.resolved_at is not None
     assert "有人" in old.response_note
+
+
+async def test_legacy_pir_alerts_end_once_without_changing_other_records(db, monkeypatch):
+    """旧版小时数提醒立即结束；已处理记录和新版提醒保持原样。"""
+    community = await create_community(db)
+    elder = await create_user(db, "legacy-pir-elder", role="elder")
+    now = datetime.now()
+    processed_at = now - timedelta(days=1)
+
+    def add_alert(rule, alert_type, message, *, resolved=False, note=None, resolved_at=None):
+        alert = Alert(
+            elder_id=elder.id, community_id=community.id,
+            alert_type=alert_type, alert_level="info", message=message,
+            trigger_rule=rule, is_resolved=resolved,
+            response_note=note, resolved_at=resolved_at,
+        )
+        db.add(alert)
+        return alert
+
+    old_absence = add_alert(
+        "no_activity_trace", "no_activity", "测试老人 已超过748小时没有活动迹象，建议电话或上门问候"
+    )
+    old_stillness = add_alert(
+        "stillness", "stillness", "测试老人 已超过25小时没有活动迹象，可能存在跌倒风险"
+    )
+    processed = add_alert(
+        "no_activity_trace", "no_activity", "测试老人 已超过700小时没有活动迹象",
+        resolved=True, note="人工核实", resolved_at=processed_at,
+    )
+    new_alert = add_alert(
+        "no_activity_trace", "no_activity", "测试老人家的红外设备报告探测区域暂无活动"
+    )
+    other_rule = add_alert(
+        "no_outing", "no_activity", "测试老人 已超过748小时没有活动迹象"
+    )
+    await db.commit()
+
+    async def no_devices(session, device_type):
+        return []
+
+    monkeypatch.setattr(alert_checker, "_elder_records_by_device_type", no_devices)
+    await alert_checker.no_activity_trace_check(now)
+    for alert in (old_absence, old_stillness, processed, new_alert, other_rule):
+        await db.refresh(alert)
+
+    for alert in (old_absence, old_stillness):
+        assert alert.is_resolved is True
+        assert alert.resolved_at == now
+        assert "旧版" in alert.response_note
+        assert "已超过" in alert.message  # 保留原文供历史追溯
+    assert processed.response_note == "人工核实"
+    assert processed.resolved_at == processed_at
+    assert new_alert.is_resolved is False
+    assert other_rule.is_resolved is False
+
+    await alert_checker.no_activity_trace_check(now + timedelta(minutes=1))
+    await db.refresh(old_absence)
+    assert old_absence.resolved_at == now  # 再运行不改写已结束记录
+
+
+async def test_no_activity_check_runs_immediately_on_scheduler_start(monkeypatch):
+    """发布后立即处理旧记录，后续仍每两小时运行。"""
+    class FakeScheduler:
+        def __init__(self):
+            self.jobs = {}
+            self.started = False
+
+        def add_job(self, func, trigger, **kwargs):
+            self.jobs[kwargs["id"]] = (func, trigger, kwargs)
+
+        def start(self):
+            self.started = True
+
+    fake = FakeScheduler()
+    monkeypatch.setattr(alert_checker, "scheduler", fake)
+    before = datetime.now()
+    alert_checker.start_scheduler()
+    after = datetime.now()
+    func, trigger, kwargs = fake.jobs["no_activity_trace_checker"]
+    assert fake.started is True
+    assert func is alert_checker.no_activity_trace_check
+    assert trigger == "interval"
+    assert kwargs["hours"] == 2
+    assert before <= kwargs["next_run_time"] <= after
 
 
 async def test_pir_offline_resolves_old_inactivity_alert(db, monkeypatch):
