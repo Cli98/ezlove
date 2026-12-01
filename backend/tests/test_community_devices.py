@@ -133,7 +133,22 @@ def test_build_status_parses_properties():
     assert status["attributes"]["heartbeat_hours"] == 24
     assert status["attributes"]["ambient_temperature"] == 25.7
     assert status["attributes"]["manned_unmanned"] is None
+    assert status["attributes"]["manned_unmanned_updated_at"] is None
     assert status["attributes_updated_at"] is not None
+
+
+def test_build_status_keeps_presence_own_report_time():
+    data = {"status": 1}
+    props = {
+        "signal": {"value": "5", "valueUpdateTime": 1796090400000},
+        "manned_unmanned": {"value": "0", "valueUpdateTime": 1796004000000},
+    }
+
+    status = phchn_open_api._build_status("SN", data, props)
+
+    assert status["attributes"]["manned_unmanned"] == 0
+    assert status["attributes"]["manned_unmanned_updated_at"] == "2026-11-30T02:00:00+00:00"
+    assert status["attributes_updated_at"] != status["attributes"]["manned_unmanned_updated_at"]
 
 
 async def test_fetch_device_status_mocked_flow(monkeypatch):

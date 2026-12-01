@@ -46,6 +46,18 @@ async def _prepare(db, monkeypatch):
         lambda: ({SN: {"sn": SN, "device_type": 12, "label": "红外探测器",
                        "elder_record_id": str(record.id)}}, ""),
     )
+
+    async def absent(sns, *, use_cache=True):
+        return {sn: {
+            "available": True,
+            "platform_status": 1,
+            "attributes": {
+                "manned_unmanned": 0,
+                "manned_unmanned_updated_at": "2026-11-19T17:00:00+00:00",
+            },
+        } for sn in sns}
+
+    monkeypatch.setattr(alert_checker.phchn_open_api, "fetch_devices_status", absent)
     return community, elder
 
 
@@ -99,8 +111,9 @@ async def test_daytime_over_threshold_alerts(db, monkeypatch):
     alert = alerts[0]
     assert alert.community_id == community.id
     assert alert.alert_level == "info"
-    assert "没有活动迹象" in alert.message
-    assert "已超过13小时" in alert.message
+    assert "红外设备报告探测区域暂无活动" in alert.message
+    assert "红外设备" in alert.message
+    assert "小时" not in alert.message
 
 
 async def test_evening_check_still_quiet(db, monkeypatch):
