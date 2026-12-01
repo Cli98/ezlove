@@ -14,6 +14,7 @@ from app.models.alert import Alert
 from app.models.care_relation import CareRelation
 from app.models.care_moment import CareMoment
 from app.models.user import User
+from app.services.pir_alerts import non_legacy_pir_alert_clause
 
 logger = logging.getLogger("ezlove.risk_scoring")
 
@@ -179,6 +180,7 @@ async def calculate_risk_score(
         select(func.count(Alert.id)).where(
             Alert.elder_id == elder_id,
             Alert.created_at >= thirty_days_ago,
+            non_legacy_pir_alert_clause(),
         )
     )).scalar() or 0
 

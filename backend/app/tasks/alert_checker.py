@@ -19,6 +19,7 @@ from app.models.community_event import CommunityEvent
 from app.models.user import User
 from app.services import alert_rules as rules_service
 from app.services import phchn_open_api
+from app.services.pir_alerts import legacy_pir_alert_predicate
 from app.services.nbiot import load_registry
 
 logger = logging.getLogger("ezlove.alert_checker")
@@ -65,6 +66,7 @@ def _effective_hours(start: datetime, end: datetime) -> float:
 # 设备类型（backend/config/nbiot_devices.json 的 device_type）
 DOOR_DEVICE_TYPE = 2
 MOTION_DEVICE_TYPE = 12
+
 
 # 设备离线判定：超过该时长仍不在线 → 暂停该设备的活跃类预警（白老师 2026-10-29：设备坏了要主动"断电"）
 DEVICE_OFFLINE_HOURS = max(1, settings.DEVICE_OFFLINE_HOURS)
@@ -844,6 +846,21 @@ async def no_activity_trace_check(now: datetime | None = None):
     _rule_cache.clear()
     total_alerts = 0
     async with async_session() as db:
+        # 旧版按建档时间或最后活动推算出的小时数不可靠；只结束该文案的待处理提醒。
+        # 保留原文与已处理记录，供历史追溯；先提交，避免后续厂家查询失败时回滚清理。
+        legacy_result = await db.execute(
+            update(Alert)
+            .where(Alert.is_resolved.is_(False), legacy_pir_alert_predicate())
+            .values(
+                is_resolved=True,
+                resolved_at=now,
+                response_note="旧版红外无活动计算口径已停用，系统自动结束提醒",
+            )
+        )
+        await db.commit()
+        if legacy_result.rowcount:
+            logger.info("旧版红外提醒已结束：%s 条", legacy_result.rowcount)
+
         records = await _elder_records_by_device_type(db, MOTION_DEVICE_TYPE)
         status_map = await phchn_open_api.fetch_devices_status(
             [sn for _, sn in records], use_cache=False
@@ -1094,7 +1111,10 @@ def start_scheduler():
     scheduler.add_job(morning_silence_check, CronTrigger(hour=8, minute=0), id="morning_silence")
     # 三条设备关怀规则的阈值与时段均可在管理后台「告警规则」页调整
     scheduler.add_job(stillness_check, "interval", hours=1, id="stillness_checker")
-    scheduler.add_job(no_activity_trace_check, "interval", hours=2, id="no_activity_trace_checker")
+    scheduler.add_job(
+        no_activity_trace_check, "interval", hours=2,
+        next_run_time=datetime.now(), id="no_activity_trace_checker",
+    )
     scheduler.add_job(no_outing_check, "interval", hours=1, id="no_outing_checker")
     # 设备离线超阈值即暂停该设备的活跃提醒（白老师 2026-10-29：设备坏了要给规则断电）
     scheduler.add_job(device_offline_check, "interval", minutes=30, id="device_offline_checker")
