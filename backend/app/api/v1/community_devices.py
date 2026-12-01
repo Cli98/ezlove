@@ -27,10 +27,10 @@ MOTION_DEVICE_TYPE = 12
 
 # 告警 → 设备类型：同一老人可能同时挂门磁、红外、报警器，设备行只展示与自身相关的记录。
 # alerts 表没有 device_sn，只能按告警语义归位（2026-11-11 森滔：报警记录要区分设备维度）。
+# 晨检按老人生活信号判断，不涉及具体硬件，因此不挂到红外设备。
 ALERT_DEVICE_TYPES: dict[str, set[int]] = {
     "stillness": {MOTION_DEVICE_TYPE},
     "no_activity": {MOTION_DEVICE_TYPE},        # 12 小时无活动
-    "morning_silence": {MOTION_DEVICE_TYPE},
     "no_outing": {DOOR_DEVICE_TYPE},
     "device_check": {DOOR_DEVICE_TYPE},         # 门磁装好仍未触发 → 核实设备
     "sos": {SOS_DEVICE_TYPE},
