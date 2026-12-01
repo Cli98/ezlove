@@ -15,7 +15,7 @@ import hashlib
 import json
 import logging
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 import httpx
@@ -89,6 +89,16 @@ def _ms_to_iso(value) -> str | None:
     try:
         return datetime.fromtimestamp(int(value) / 1000).isoformat(timespec="seconds")
     except (TypeError, ValueError, OSError):
+        return None
+
+
+def _ms_to_iso_utc(value) -> str | None:
+    try:
+        timestamp = int(value)
+        if timestamp <= 0:
+            return None
+        return datetime.fromtimestamp(timestamp / 1000, tz=timezone.utc).isoformat(timespec="seconds")
+    except (TypeError, ValueError, OSError, OverflowError):
         return None
 
 
@@ -187,6 +197,9 @@ def _build_status(sn: str, data: dict, props: dict) -> dict:
             "heartbeat_hours": _to_int(prop_value("heartbeat")),
             "ambient_temperature": _to_float(prop_value("ambient_temperature")),
             "manned_unmanned": _to_int(prop_value("manned_unmanned")),
+            "manned_unmanned_updated_at": _ms_to_iso_utc(
+                (props.get("manned_unmanned") or {}).get("valueUpdateTime")
+            ),
             "tamper_status": _to_int(prop_value("tamper_status")),
             "hardware": prop_value("hardware"),
             "iccid": prop_value("iccid"),

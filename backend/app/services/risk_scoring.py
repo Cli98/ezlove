@@ -116,9 +116,14 @@ async def calculate_risk_score(
     if last_view:
         last_times.append(last_view)
 
+    # 与无活动提醒共用正向活动口径；告警同步及无人事件不能刷新活跃时间。
+    from app.tasks.alert_checker import SIGNAL_EVENT_TYPES
+
     last_event = (await db.execute(
         select(CommunityEvent.created_at).where(
             CommunityEvent.elder_id == elder_id,
+            CommunityEvent.event_type.in_(SIGNAL_EVENT_TYPES),
+            CommunityEvent.source != "alert",
         ).order_by(desc(CommunityEvent.created_at)).limit(1)
     )).scalar_one_or_none()
     if last_event:

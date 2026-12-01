@@ -604,6 +604,65 @@ def _is_device_offline(sn: str) -> bool:
     return since is not None and datetime.now() - since >= timedelta(hours=DEVICE_OFFLINE_HOURS)
 
 
+def _pir_presence(status: dict | None) -> int | None:
+    """仅在线设备明确上报的 0/1 才能用于判断，离线属性是旧值。"""
+    if not status or not status.get("available") or status.get("platform_status") != 1:
+        return None
+    value = (status.get("attributes") or {}).get("manned_unmanned")
+    if type(value) is not int or value not in (0, 1):
+        return None
+    return value if _pir_presence_updated_at(status) is not None else None
+
+
+def _pir_presence_updated_at(status: dict) -> datetime | None:
+    """厂家属性时间带时区；转换为与数据库活动时间相同的本地无时区时间。"""
+    value = (status.get("attributes") or {}).get("manned_unmanned_updated_at")
+    if not value:
+        return None
+    try:
+        reported_at = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if reported_at.tzinfo is not None:
+        return reported_at.astimezone().replace(tzinfo=None)
+    return reported_at
+
+
+def _pir_absence_confirmed(
+    status: dict, last_active: datetime | None, now: datetime, threshold_hours: int,
+    *, exclude_quiet_hours: bool,
+) -> bool:
+    """平台明确报无人，且没有更晚的活动；活动记录只作保护，不从建档时间推算。"""
+    if _pir_presence(status) != 0:
+        return False
+    reported_at = _pir_presence_updated_at(status)
+    if reported_at is None or reported_at > now + timedelta(minutes=5):
+        return False
+    if last_active is None:
+        return True  # 厂家已按设备自己的无人判断时间确认，无须编造建档起算时长
+    if last_active >= reported_at:
+        return False
+    elapsed = (
+        _effective_hours(last_active, now) if exclude_quiet_hours
+        else (now - last_active).total_seconds() / 3600
+    )
+    return elapsed >= threshold_hours
+
+
+async def _resolve_pir_inactivity_alerts(db, record, now: datetime, reason: str) -> None:
+    """厂家已确认有人或设备已离线时，结束尚未处理的旧红外活动提醒。"""
+    await db.execute(
+        update(Alert)
+        .where(
+            Alert.elder_id == record.elder_id,
+            Alert.community_id == record.community_id,
+            Alert.trigger_rule.in_(("no_activity_trace", "stillness")),
+            Alert.is_resolved == False,  # noqa: E712
+        )
+        .values(is_resolved=True, resolved_at=now, response_note=reason)
+    )
+
+
 async def _canteen_last_seen(db, elder_id) -> datetime | None:
     """食堂就餐也算活动信号（白老师 2026-10-29：只看硬件活跃，但走访/就餐不应再报没动静）。"""
     community_ids = (await db.execute(
@@ -696,7 +755,7 @@ async def stillness_check():
     """红外短时静止：默认关闭（2026-11-11 并入「12 小时无活动」口径，见 no_activity_trace_check）。
 
     阈值、生效时段、提醒间隔都读 alert_rules；社区如在管理后台重新开启，
-    仍按原逻辑判定（默认 7:00–22:00），已达到“无活动”时长的老人不重复提醒。
+    仅在在线红外明确上报无人后判定，不把没有上报当作静止。
     """
     now = datetime.now()
     _name_cache.clear()
@@ -704,6 +763,7 @@ async def stillness_check():
     total_alerts = 0
     async with async_session() as db:
         records = await _elder_records_by_device_type(db, MOTION_DEVICE_TYPE)
+        eligible = []
         for record, sn in records:
             # 设备离线超阈值 → 暂停该设备的活跃提醒，避免把“设备坏了”报成“老人没活动”
             if _is_device_offline(sn):
@@ -714,17 +774,26 @@ async def stillness_check():
             start, end = _window(cfg["params"], (7, 22))
             if not (start <= now.hour < end):
                 continue
+            eligible.append((record, sn, cfg))
 
+        status_map = await phchn_open_api.fetch_devices_status(
+            [sn for _, sn, _ in eligible], use_cache=False
+        ) if eligible else {}
+        for record, sn, cfg in eligible:
+            status = status_map.get(sn) or {}
             last_active = await _last_activity_at(db, record.elder_id)
-            baseline = max(last_active, record.created_at) if last_active else record.created_at
-            elapsed = (now - baseline).total_seconds() / 3600
-            if elapsed < cfg["hours"]:
+            if not _pir_absence_confirmed(
+                status, last_active, now, cfg["hours"], exclude_quiet_hours=False
+            ):
                 continue
 
             trace_cfg = await _rule_entry(
                 db, record.community_id, "no_activity_trace", record.care_level
             )
-            if trace_cfg and trace_cfg["enabled"] and elapsed >= trace_cfg["hours"]:
+            if trace_cfg and trace_cfg["enabled"] and (
+                last_active is None
+                or _effective_hours(last_active, now) >= trace_cfg["hours"]
+            ):
                 continue
 
             dedupe = timedelta(hours=_hours_param(cfg["params"], "dedupe_hours", 6))
@@ -746,7 +815,7 @@ async def stillness_check():
                 community_id=record.community_id,
                 alert_type="stillness",
                 alert_level=severity,
-                message=f"{elder_name} 已超过{int(elapsed)}小时没有活动迹象，可能存在跌倒风险，建议尽快电话或上门确认",
+                message=f"{elder_name} 家的红外设备报告探测区域暂无活动，建议电话或上门问候",
                 trigger_rule="stillness",
                 assigned_worker_id=record.assigned_worker_id,
                 response_deadline=now + timedelta(minutes=30),
@@ -764,11 +833,11 @@ async def stillness_check():
 # ── Job 8: 无活动提醒（默认每 2 小时跑，夜间时段不判）──
 
 async def no_activity_trace_check(now: datetime | None = None):
-    """无活动提醒（默认 12 小时）：清醒时段没有任何活动迹象即提醒，最低级 info。
+    """红外无活动提醒：在线设备明确上报无人后才提醒，最低级 info。
 
-    森滔 2026-11-11 确认口径：满 12 小时提醒一次（最低级）；仍未检测到活动，
-    再过 12 小时再提醒一次，如此循环。重复间隔内不因告警被标记已处理而提前重报。
-    森滔 2026-11-20 补充：夜间睡眠时段（22:00-07:00）不计入时长，只在白天检查。
+    厂家正常活动时可能不发事件，不能从建档时间或最后一条事件计算无人时长。
+    厂家自己的无人判断时间由设备配置；本地阈值只保护最近有确切活动记录的情况。
+    重复间隔内不因提醒被标记已处理而提前重报；夜间只暂停新提醒。
     """
     now = now or datetime.now()
     _name_cache.clear()
@@ -776,7 +845,21 @@ async def no_activity_trace_check(now: datetime | None = None):
     total_alerts = 0
     async with async_session() as db:
         records = await _elder_records_by_device_type(db, MOTION_DEVICE_TYPE)
+        status_map = await phchn_open_api.fetch_devices_status(
+            [sn for _, sn in records], use_cache=False
+        ) if records else {}
         for record, sn in records:
+            status = status_map.get(sn) or {}
+            if status.get("available") and status.get("platform_status") != 1:
+                await _resolve_pir_inactivity_alerts(
+                    db, record, now, "设备已离线或未激活，暂停红外活动判断"
+                )
+                continue
+            if _pir_presence(status) == 1:
+                await _resolve_pir_inactivity_alerts(
+                    db, record, now, "红外设备已报告有人，自动结束提醒"
+                )
+                continue
             if _is_device_offline(sn):
                 continue
             cfg = await _rule_entry(
@@ -790,10 +873,9 @@ async def no_activity_trace_check(now: datetime | None = None):
                 continue
 
             last_active = await _last_activity_at(db, record.elder_id)
-            baseline = max(last_active, record.created_at) if last_active else record.created_at
-            # 夜间静默不计入时长，避免老人正常睡觉被误判为异常
-            elapsed = _effective_hours(baseline, now)
-            if elapsed < cfg["hours"]:
+            if not _pir_absence_confirmed(
+                status, last_active, now, cfg["hours"], exclude_quiet_hours=True
+            ):
                 continue
 
             dedupe = timedelta(hours=_hours_param(cfg["params"], "dedupe_hours", 12))
@@ -817,7 +899,7 @@ async def no_activity_trace_check(now: datetime | None = None):
                 # alert_type 列宽 varchar(16)，长规则名放 trigger_rule（varchar32）
                 alert_type="no_activity",
                 alert_level=severity,
-                message=f"{elder_name} 已超过{int(elapsed)}小时没有活动迹象，建议电话或上门问候",
+                message=f"{elder_name} 家的红外设备报告探测区域暂无活动，建议电话或上门问候",
                 trigger_rule="no_activity_trace",
                 assigned_worker_id=record.assigned_worker_id,
                 response_deadline=now + timedelta(minutes=30),
