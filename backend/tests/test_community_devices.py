@@ -365,6 +365,51 @@ async def test_device_detail_scopes_alerts_by_device_type(db, client, registry, 
     assert [alert["alert_type"] for alert in resp.json()["alerts"]] == ["no_activity"]
 
 
+async def test_morning_silence_remains_in_alerts_but_not_pir_device(db, client, registry, monkeypatch):
+    """晨检依据老人活动信号生成，不应占用红外设备的最近记录。"""
+    _, community, _, worker, _, elder = await _two_communities_with_elders(db, registry)
+    now = datetime.now()
+    pir_alert = await create_alert(
+        db, elder_id=elder.id, community_id=community.id,
+        alert_type="no_activity", alert_level="info",
+        message="红外设备报告探测区域暂无活动", trigger_rule="no_activity_trace",
+        is_resolved=True, created_at=now - timedelta(days=1),
+    )
+    morning_alert = await create_alert(
+        db, elder_id=elder.id, community_id=community.id,
+        alert_type="morning_silence", alert_level="warning",
+        message="超过24小时无活动信号（晨间检查）", trigger_rule="morning_silence",
+        created_at=now - timedelta(hours=1),
+    )
+    await create_alert(
+        db, elder_id=elder.id, community_id=community.id,
+        alert_type="morning_silence", alert_level="warning",
+        message="已处理的晨间检查", trigger_rule="morning_silence",
+        is_resolved=True, created_at=now - timedelta(hours=2),
+    )
+    _fake_fetch_many(monkeypatch)
+
+    async def fake_status(sn, use_cache=True):
+        return _stub_status(sn)
+
+    monkeypatch.setattr(phchn_open_api, "fetch_device_status", fake_status)
+
+    listed = await client.get("/api/v1/community/devices", headers=worker_headers(worker))
+    assert listed.status_code == 200
+    device = next(row for row in listed.json()["devices"] if row["sn"] == "SN-B")
+    assert device["last_alert"]["message"] == pir_alert.message
+    assert device["last_record"]["alert_type"] == "no_activity"
+
+    detail = await client.get("/api/v1/community/devices/SN-B", headers=worker_headers(worker))
+    assert detail.status_code == 200
+    assert [alert["alert_type"] for alert in detail.json()["alerts"]] == ["no_activity"]
+    assert [record["alert_type"] for record in detail.json()["records"]] == ["no_activity"]
+
+    pending = await client.get("/api/v1/community/alerts/pending", headers=worker_headers(worker))
+    assert pending.status_code == 200
+    assert [alert["id"] for alert in pending.json()] == [str(morning_alert.id)]
+
+
 async def test_legacy_pir_alerts_do_not_fill_device_history(db, client, registry, monkeypatch):
     """旧版时长误报保留在数据库，但不占据设备最近记录的查询窗口。"""
     community, _, worker, _, elder, _ = await _two_communities_with_elders(db, registry)
