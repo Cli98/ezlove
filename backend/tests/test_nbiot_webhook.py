@@ -22,9 +22,10 @@ from tests.helpers import (
 
 pytestmark = pytest.mark.asyncio(loop_scope="session")
 
-BUTTON_SN = "869978086196018"
-PIR_SN = "869978086196026"
-DOOR_SN = "865619089993266"
+# 用例内注入的合成 SN（load_registry 被 monkeypatch，不读随包配置）
+BUTTON_SN = "TEST-BTN-0001"
+PIR_SN = "TEST-PIR-0001"
+DOOR_SN = "TEST-DOOR-0001"
 
 
 @pytest.fixture(autouse=True)
@@ -81,14 +82,16 @@ async def _all_alerts(db) -> list[Alert]:
 
 
 async def test_config_file_has_real_devices():
-    """随包配置必须包含三台真实设备（防止误删导致线上静默丢事件）。"""
+    """随包配置必须包含真实入户设备（防止误删导致线上静默丢事件）。
+
+    E01 三件套（门磁 / 语音报警器 / 红外）为已绑定老人的设备，SN 与类型固定。
+    历史测试机器（86开头未绑定三台）已于 2026-12-07 从台账删除。
+    """
     registry, _ = nbiot.load_registry()
-    assert BUTTON_SN in registry
-    assert PIR_SN in registry
-    assert DOOR_SN in registry
-    assert registry[BUTTON_SN]["device_type"] == 6
-    assert registry[PIR_SN]["device_type"] == 12
-    assert registry[DOOR_SN]["device_type"] == 2
+    assert registry["863182070177847"]["device_type"] == 2
+    assert registry["862414086046232"]["device_type"] == 6
+    assert registry["862361073555016"]["device_type"] == 12
+    assert len(registry) >= 42
 
 
 async def test_button_press_creates_family_and_community_alerts(client, db, devices):

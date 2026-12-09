@@ -25,9 +25,6 @@ from tests.helpers import (
 
 pytestmark = pytest.mark.asyncio(loop_scope="session")
 
-BUTTON_SN = "869978086196018"
-PIR_SN = "869978086196026"
-
 
 @pytest.fixture(autouse=True)
 def _reset_platform_caches(monkeypatch):
