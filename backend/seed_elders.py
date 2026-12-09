@@ -72,7 +72,7 @@ AREAS = [
 ]
 
 WORKERS = [
-    {"role_label": "站长", "name": "陈明华"},
+    {"role_label": "站长", "name": "白莉娜"},
     {"role_label": "副站长", "name": "李芳"},
     {"role_label": "网格员", "name": "张建国"},
     {"role_label": "网格员", "name": "王秀英"},
