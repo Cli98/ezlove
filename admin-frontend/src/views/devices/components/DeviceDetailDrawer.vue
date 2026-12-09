@@ -30,7 +30,8 @@
             </div>
 
             <section class="drawer-card">
-              <h3>实时状态</h3>
+              <h3>设备状态</h3>
+              <p v-if="detail.device_type === 12" class="drawer-hint mb-3">这里显示厂家最近一次上报，设备正常活动期间可能没有新记录。</p>
               <div class="kv-grid">
                 <div class="kv"><small>在线状态</small><b :class="['kv-status', statusTone]">{{ detail.platform.available ? detail.platform.status_label : '—' }}</b></div>
                 <div class="kv"><small>信号强度</small><b>{{ attrs.signal != null ? `${attrs.signal} / 5` : '—' }}</b></div>
@@ -38,10 +39,11 @@
                 <div class="kv"><small>电压</small><b>{{ attrs.voltage != null ? `${attrs.voltage} mV` : '—' }}</b></div>
                 <div class="kv"><small>心跳周期</small><b>{{ attrs.heartbeat_hours != null ? `${attrs.heartbeat_hours} 小时` : '—' }}</b></div>
                 <div v-if="attrs.ambient_temperature != null" class="kv"><small>环境温度</small><b>{{ attrs.ambient_temperature }} ℃</b></div>
-                <div v-if="attrs.manned_unmanned != null" class="kv"><small>人体感应</small><b>{{ attrs.manned_unmanned === 1 ? '有人' : '无人' }}</b></div>
+                <div v-if="detail.device_type === 12" class="kv"><small>厂家上报的人体感应</small><b :class="{ 'kv-status unknown': pirPresenceText === '待确认' }">{{ pirPresenceText }}</b></div>
+                <div v-if="detail.device_type === 12" class="kv"><small>感应最近上报</small><b>{{ formatTime(attrs.manned_unmanned_updated_at) }}</b></div>
                 <div v-if="attrs.tamper_status != null" class="kv"><small>防拆状态</small><b :class="{ 'kv-low': attrs.tamper_status === 1 }">{{ attrs.tamper_status === 1 ? '已拆卸' : '已安装' }}</b></div>
                 <div class="kv"><small>最后上报</small><b>{{ formatTime(detail.platform.last_online_time) }}</b></div>
-                <div class="kv"><small>属性更新</small><b>{{ formatTime(detail.platform.attributes_updated_at) }}</b></div>
+                <div class="kv"><small>设备属性更新</small><b>{{ formatTime(detail.platform.attributes_updated_at) }}</b></div>
               </div>
             </section>
 
@@ -163,6 +165,15 @@ function conclusionTag(record) {
 }
 const attrs = computed(() => detail.value?.platform?.attributes || {})
 
+const pirPresenceText = computed(() => {
+  const platform = detail.value?.platform
+  if (!platform?.available || platform.platform_status !== 1) return '待确认'
+  if (!attrs.value.manned_unmanned_updated_at || Number.isNaN(Date.parse(attrs.value.manned_unmanned_updated_at))) return '待确认'
+  if (attrs.value.manned_unmanned === 1) return '有人'
+  if (attrs.value.manned_unmanned === 0) return '无人'
+  return '待确认'
+})
+
 const batteryText = computed(() => {
   if (attrs.value.battery == null) return '—'
   return attrs.value.battery === 0 ? '电量低' : '正常'
@@ -188,6 +199,7 @@ function riskLevelLabel(level) {
 function formatTime(value) {
   if (!value) return '—'
   const date = new Date(value)
+  if (Number.isNaN(date.getTime())) return '—'
   return `${date.getMonth() + 1}月${date.getDate()}日 ${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`
 }
 

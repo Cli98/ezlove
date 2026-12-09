@@ -14,6 +14,7 @@ from app.models.alert import Alert
 from app.models.care_relation import CareRelation
 from app.models.care_moment import CareMoment
 from app.models.user import User
+from app.services.pir_alerts import non_legacy_pir_alert_clause
 
 logger = logging.getLogger("ezlove.risk_scoring")
 
@@ -116,9 +117,14 @@ async def calculate_risk_score(
     if last_view:
         last_times.append(last_view)
 
+    # 与无活动提醒共用正向活动口径；告警同步及无人事件不能刷新活跃时间。
+    from app.tasks.alert_checker import SIGNAL_EVENT_TYPES
+
     last_event = (await db.execute(
         select(CommunityEvent.created_at).where(
             CommunityEvent.elder_id == elder_id,
+            CommunityEvent.event_type.in_(SIGNAL_EVENT_TYPES),
+            CommunityEvent.source != "alert",
         ).order_by(desc(CommunityEvent.created_at)).limit(1)
     )).scalar_one_or_none()
     if last_event:
@@ -174,6 +180,7 @@ async def calculate_risk_score(
         select(func.count(Alert.id)).where(
             Alert.elder_id == elder_id,
             Alert.created_at >= thirty_days_ago,
+            non_legacy_pir_alert_clause(),
         )
     )).scalar() or 0
 

@@ -8,7 +8,7 @@
 2026-11-11 森滔改口径：无活动满 12 小时提醒一次（最低级 info），仍未活动则每 12 小时再提醒一次；
 原 1 小时短时静止规则并入该口径并默认关闭（用例里手动开启仍可验证原逻辑）。
 """
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from sqlalchemy import select
@@ -33,6 +33,26 @@ def _reset_offline_state():
     alert_checker._offline_since.clear()
     yield
     alert_checker._offline_since.clear()
+
+
+@pytest.fixture(autouse=True)
+def _stub_pir_status(monkeypatch):
+    """默认给红外用例一份在线且明确报“无人”的平台快照，避免测试访问厂家。"""
+    async def absent(sns, *, use_cache=True):
+        return {
+            sn: {
+                "available": True,
+                "platform_status": 1,
+                "attributes": {
+                    "manned_unmanned": 0,
+                    "manned_unmanned_updated_at": datetime.now(timezone.utc).isoformat(),
+                },
+            }
+            for sn in sns
+        }
+
+    monkeypatch.setattr(alert_checker.phchn_open_api, "fetch_devices_status", absent)
+    return absent
 
 
 def _patch_registry(monkeypatch, record_id, device_type: int, sn: str):
@@ -91,8 +111,8 @@ async def test_stillness_alert_when_no_activity(db, monkeypatch):
     assert alerts[0].alert_type == "stillness"
     assert alerts[0].alert_level == "urgent"          # A 类 → urgent
     assert alerts[0].elder_id == elder.id
-    assert "10小时没有活动迹象" in alerts[0].message
-    assert "跌倒风险" in alerts[0].message
+    assert "红外设备" in alerts[0].message
+    assert "小时" not in alerts[0].message
 
 
 async def test_stillness_recent_activity_suppresses(db, monkeypatch):
@@ -174,7 +194,7 @@ async def test_stillness_escalated_to_no_activity_trace(db, monkeypatch):
     await alert_checker.no_activity_trace_check()
     alerts = await _alerts(db, "no_activity_trace")
     assert len(alerts) == 1
-    assert "10小时没有活动迹象" in alerts[0].message
+    assert "红外设备" in alerts[0].message
 
 
 # ── 红外无活动提醒（默认 12 小时、最低级 info、每 12 小时循环，全天生效）──
@@ -194,9 +214,224 @@ async def test_no_activity_trace_alert(db, monkeypatch):
     alerts = await _alerts(db, "no_activity_trace")
     assert len(alerts) == 1
     assert alerts[0].alert_level == "info"          # 最低级：只做平台展示
-    assert "没有活动迹象" in alerts[0].message
+    assert "红外设备报告探测区域暂无活动" in alerts[0].message
     # 规则全名 17 字符，写进 alerts.alert_type（varchar16）会直接报错，故用短名
     assert alerts[0].alert_type == "no_activity"
+
+
+async def test_pir_silent_but_present_never_creates_inactivity_alert(db, monkeypatch):
+    """厂家正常活动可能不写事件，在线“有人”不能被建档时间推成几百小时无人。"""
+    community, _, record = await _motion_elder(db, "trace-present", idle_hours=None)
+    await _set_rule(db, community.id, "no_activity_trace", hours=12, **FULL_DAY)
+    _patch_registry(monkeypatch, record.id, alert_checker.MOTION_DEVICE_TYPE, "PIR-PRESENT")
+
+    async def present(sns, *, use_cache=True):
+        return {sn: {"available": True, "platform_status": 1,
+                     "attributes": {"manned_unmanned": 1,
+                                    "manned_unmanned_updated_at": datetime.now(timezone.utc).isoformat()}} for sn in sns}
+
+    monkeypatch.setattr(alert_checker.phchn_open_api, "fetch_devices_status", present)
+    await alert_checker.no_activity_trace_check()
+    assert await _alerts(db, "no_activity_trace") == []
+
+
+async def test_pir_confirmed_absent_without_history_uses_vendor_state(db, monkeypatch):
+    """在线设备明确报无人后可以提醒，但不能把建档日期当成无人时长。"""
+    community, _, record = await _motion_elder(db, "trace-absent", idle_hours=None)
+    await _set_rule(db, community.id, "no_activity_trace", hours=12, **FULL_DAY)
+    _patch_registry(monkeypatch, record.id, alert_checker.MOTION_DEVICE_TYPE, "PIR-ABSENT")
+
+    await alert_checker.no_activity_trace_check()
+
+    alerts = await _alerts(db, "no_activity_trace")
+    assert len(alerts) == 1
+    assert "红外设备" in alerts[0].message
+    assert "小时" not in alerts[0].message
+
+
+async def test_pir_offline_or_unknown_does_not_create_inactivity_alert(db, monkeypatch):
+    """离线设备保存的旧人体感应值、平台不可用，都不能证明老人不在。"""
+    community, _, record = await _motion_elder(db, "trace-offline", idle_hours=None)
+    await _set_rule(db, community.id, "no_activity_trace", hours=12, **FULL_DAY)
+    _patch_registry(monkeypatch, record.id, alert_checker.MOTION_DEVICE_TYPE, "PIR-OFFLINE")
+
+    async def offline(sns, *, use_cache=True):
+        return {sn: {"available": True, "platform_status": 2,
+                     "attributes": {"manned_unmanned": 0}} for sn in sns}
+
+    monkeypatch.setattr(alert_checker.phchn_open_api, "fetch_devices_status", offline)
+    await alert_checker.no_activity_trace_check()
+    assert await _alerts(db, "no_activity_trace") == []
+
+    async def unavailable(sns, *, use_cache=True):
+        return {sn: {"available": False, "platform_status": None,
+                     "attributes": {}} for sn in sns}
+
+    monkeypatch.setattr(alert_checker.phchn_open_api, "fetch_devices_status", unavailable)
+    await alert_checker.no_activity_trace_check()
+    assert await _alerts(db, "no_activity_trace") == []
+
+
+async def test_pir_activity_after_absence_snapshot_suppresses_stale_absence(db, monkeypatch):
+    """厂家仍返回旧无人状态时，之后的真实活动不能被它覆盖。"""
+    community, _, record = await _motion_elder(db, "trace-stale", idle_hours=13)
+    await _set_rule(db, community.id, "no_activity_trace", hours=12, **FULL_DAY)
+    _patch_registry(monkeypatch, record.id, alert_checker.MOTION_DEVICE_TYPE, "PIR-STALE")
+
+    async def stale_absence(sns, *, use_cache=True):
+        reported = (datetime.now(timezone.utc) - timedelta(hours=14)).isoformat()
+        return {sn: {"available": True, "platform_status": 1,
+                     "attributes": {"manned_unmanned": 0,
+                                    "manned_unmanned_updated_at": reported}} for sn in sns}
+
+    monkeypatch.setattr(alert_checker.phchn_open_api, "fetch_devices_status", stale_absence)
+    await alert_checker.no_activity_trace_check()
+    assert await _alerts(db, "no_activity_trace") == []
+
+
+async def test_pir_present_resolves_old_inactivity_alert(db, monkeypatch):
+    """当前在线且有人时，自动结束先前尚未处理的无活动提醒。"""
+    community, elder, record = await _motion_elder(db, "trace-resolve", idle_hours=None)
+    await _set_rule(db, community.id, "no_activity_trace", hours=12, **FULL_DAY)
+    _patch_registry(monkeypatch, record.id, alert_checker.MOTION_DEVICE_TYPE, "PIR-RESOLVE")
+    db.add(Alert(elder_id=elder.id, community_id=community.id, alert_type="no_activity",
+                 alert_level="info", message="红外设备报告探测区域暂无活动",
+                 trigger_rule="no_activity_trace", is_resolved=False))
+    await db.commit()
+
+    async def present(sns, *, use_cache=True):
+        return {sn: {"available": True, "platform_status": 1,
+                     "attributes": {"manned_unmanned": 1,
+                                    "manned_unmanned_updated_at": datetime.now(timezone.utc).isoformat()}} for sn in sns}
+
+    monkeypatch.setattr(alert_checker.phchn_open_api, "fetch_devices_status", present)
+    await alert_checker.no_activity_trace_check()
+    old = (await _alerts(db, "no_activity_trace"))[0]
+    await db.refresh(old)
+    assert old.is_resolved is True
+    assert old.resolved_at is not None
+    assert "有人" in old.response_note
+
+
+async def test_legacy_pir_alerts_end_once_without_changing_other_records(db, monkeypatch):
+    """旧版小时数提醒立即结束；已处理记录和新版提醒保持原样。"""
+    community = await create_community(db)
+    elder = await create_user(db, "legacy-pir-elder", role="elder")
+    now = datetime.now()
+    processed_at = now - timedelta(days=1)
+
+    def add_alert(rule, alert_type, message, *, resolved=False, note=None, resolved_at=None):
+        alert = Alert(
+            elder_id=elder.id, community_id=community.id,
+            alert_type=alert_type, alert_level="info", message=message,
+            trigger_rule=rule, is_resolved=resolved,
+            response_note=note, resolved_at=resolved_at,
+        )
+        db.add(alert)
+        return alert
+
+    old_absence = add_alert(
+        "no_activity_trace", "no_activity", "测试老人 已超过748小时没有活动迹象，建议电话或上门问候"
+    )
+    old_stillness = add_alert(
+        "stillness", "stillness", "测试老人 已超过25小时没有活动迹象，可能存在跌倒风险"
+    )
+    processed = add_alert(
+        "no_activity_trace", "no_activity", "测试老人 已超过700小时没有活动迹象",
+        resolved=True, note="人工核实", resolved_at=processed_at,
+    )
+    new_alert = add_alert(
+        "no_activity_trace", "no_activity", "测试老人家的红外设备报告探测区域暂无活动"
+    )
+    other_rule = add_alert(
+        "no_outing", "no_activity", "测试老人 已超过748小时没有活动迹象"
+    )
+    await db.commit()
+
+    async def no_devices(session, device_type):
+        return []
+
+    monkeypatch.setattr(alert_checker, "_elder_records_by_device_type", no_devices)
+    await alert_checker.no_activity_trace_check(now)
+    for alert in (old_absence, old_stillness, processed, new_alert, other_rule):
+        await db.refresh(alert)
+
+    for alert in (old_absence, old_stillness):
+        assert alert.is_resolved is True
+        assert alert.resolved_at == now
+        assert "旧版" in alert.response_note
+        assert "已超过" in alert.message  # 保留原文供历史追溯
+    assert processed.response_note == "人工核实"
+    assert processed.resolved_at == processed_at
+    assert new_alert.is_resolved is False
+    assert other_rule.is_resolved is False
+
+    await alert_checker.no_activity_trace_check(now + timedelta(minutes=1))
+    await db.refresh(old_absence)
+    assert old_absence.resolved_at == now  # 再运行不改写已结束记录
+
+
+async def test_no_activity_check_runs_immediately_on_scheduler_start(monkeypatch):
+    """发布后立即处理旧记录，后续仍每两小时运行。"""
+    class FakeScheduler:
+        def __init__(self):
+            self.jobs = {}
+            self.started = False
+
+        def add_job(self, func, trigger, **kwargs):
+            self.jobs[kwargs["id"]] = (func, trigger, kwargs)
+
+        def start(self):
+            self.started = True
+
+    fake = FakeScheduler()
+    monkeypatch.setattr(alert_checker, "scheduler", fake)
+    before = datetime.now()
+    alert_checker.start_scheduler()
+    after = datetime.now()
+    func, trigger, kwargs = fake.jobs["no_activity_trace_checker"]
+    assert fake.started is True
+    assert func is alert_checker.no_activity_trace_check
+    assert trigger == "interval"
+    assert kwargs["hours"] == 2
+    assert before <= kwargs["next_run_time"] <= after
+
+
+async def test_pir_offline_resolves_old_inactivity_alert(db, monkeypatch):
+    """设备离线时旧的老人无活动提醒应结束，后续改按设备问题核实。"""
+    community, elder, record = await _motion_elder(db, "trace-offline-resolve", idle_hours=None)
+    await _set_rule(db, community.id, "no_activity_trace", hours=12, **FULL_DAY)
+    _patch_registry(monkeypatch, record.id, alert_checker.MOTION_DEVICE_TYPE, "PIR-OFF-RESOLVE")
+    db.add(Alert(elder_id=elder.id, community_id=community.id, alert_type="no_activity",
+                 alert_level="info", message="旧提醒", trigger_rule="no_activity_trace",
+                 is_resolved=False))
+    await db.commit()
+
+    async def offline(sns, *, use_cache=True):
+        return {sn: {"available": True, "platform_status": 2,
+                     "attributes": {"manned_unmanned": 0}} for sn in sns}
+
+    monkeypatch.setattr(alert_checker.phchn_open_api, "fetch_devices_status", offline)
+    await alert_checker.no_activity_trace_check()
+    old = (await _alerts(db, "no_activity_trace"))[0]
+    await db.refresh(old)
+    assert old.is_resolved is True
+    assert "离线" in old.response_note
+
+
+async def test_pir_absence_without_property_time_is_unknown(db, monkeypatch):
+    """只有无人值但没有该属性的上报时间，无法排除旧值，不生成老人提醒。"""
+    community, _, record = await _motion_elder(db, "trace-no-time", idle_hours=None)
+    await _set_rule(db, community.id, "no_activity_trace", hours=12, **FULL_DAY)
+    _patch_registry(monkeypatch, record.id, alert_checker.MOTION_DEVICE_TYPE, "PIR-NO-TIME")
+
+    async def no_time(sns, *, use_cache=True):
+        return {sn: {"available": True, "platform_status": 1,
+                     "attributes": {"manned_unmanned": 0}} for sn in sns}
+
+    monkeypatch.setattr(alert_checker.phchn_open_api, "fetch_devices_status", no_time)
+    await alert_checker.no_activity_trace_check()
+    assert await _alerts(db, "no_activity_trace") == []
 
 
 async def test_no_activity_trace_recent_activity_suppresses(db, monkeypatch):
